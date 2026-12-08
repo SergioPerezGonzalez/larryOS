@@ -1192,8 +1192,9 @@ step_hermes() {
   # Desactivar memoria por defecto de Hermes y paralelismo de subagentes
   hermes config set memory.memory_enabled false
   hermes config set memory.user_profile_enabled false
-  hermes config set delegation.enabled false
-  hermes config set delegation.max_concurrent 1
+  # Hermes no tiene 'delegation.enabled': la delegación se corta deshabilitando la tool
+  # delegate_task (más abajo, disabled_tools); aquí solo se limita la concurrencia.
+  hermes config set delegation.max_concurrent_children 1
 
   # Tareas auxiliares -> Granite en P-cores. El resumidor debe tener contexto >= al del principal (ambos ${MAIN_CTX}).
   for t in compression title_generation; do
@@ -1206,10 +1207,11 @@ step_hermes() {
   write_hermes_rules
 
   # Registrar MCP larrymemory y bloquear herramientas memory / delegate_task en config.yaml
-  local hermes_bin hermes_py
-  hermes_bin="$(command -v hermes)"
-  hermes_py="$(head -n1 "$hermes_bin" 2>/dev/null | sed -n 's/^#!//p' | awk '{print $1}')"
-  [ -x "${hermes_py:-}" ] || hermes_py="python3"
+  # El comando 'hermes' es un lanzador de shell (su shebang es bash/sh, no Python): editar
+  # config.yaml con el Python del venv de LarryOS, que ya trae PyYAML (dependencia de huggingface_hub).
+  local hermes_py="$VENV/bin/python"
+  [ -x "$hermes_py" ] || die "falta $hermes_py: ejecuta primero el paso 'build'"
+  "$hermes_py" -c 'import yaml' 2>/dev/null || uv pip install --python "$hermes_py" pyyaml
 
   "$hermes_py" - "$HERMES_DIR/config.yaml" "$LIB/larry_memory_mcp.py" "$LARRY_HOME" "$EMB_DIM" "http://${LISTEN}" "$LIB/larry_skills.py" <<'PY'
 import os, sys
@@ -1230,8 +1232,9 @@ mem["memory_enabled"] = False
 mem["user_profile_enabled"] = False
 
 deleg = cfg.setdefault("delegation", {})
-deleg["enabled"] = False
-deleg["max_concurrent"] = 1
+deleg.pop("enabled", None)          # claves antiguas que Hermes no reconoce
+deleg.pop("max_concurrent", None)
+deleg["max_concurrent_children"] = 1
 
 disabled = cfg.setdefault("disabled_tools", [])
 if not isinstance(disabled, list):

@@ -1,0 +1,9 @@
+# Índice local de CodeGraph
+.codegraph/
+
+# Capturas y metadatos de Windows/WSL
+WhatsApp Image *.jpeg
+*:Zone.Identifier
+
+# Ficheros temporales de editores
+.*.swp
