@@ -81,6 +81,19 @@ detect_topology() {
   P_N="$(count_cpus "$P_CPUS")"; E_N="$(count_cpus "${E_CPUS:-0}")"
 }
 
+# Intel oneMKL: user_configuration.json lo instala con el SO, pero un sistema ya instalado
+# puede no tenerlo: se instala aquí con pacman si falta.
+ensure_mkl() {
+  [ "$USE_MKL" = 1 ] || return 0
+  if [ ! -f "$MKLROOT/include/mkl.h" ] || [ ! -e "$MKLROOT/lib/libmkl_rt.so" ]; then
+    command -v pacman >/dev/null 2>&1 || die "falta Intel oneMKL en $MKLROOT y no hay pacman: instálalo o usa USE_MKL=0"
+    log "Instalando Intel oneMKL (intel-oneapi-mkl)"
+    sudo pacman -S --needed --noconfirm intel-oneapi-mkl
+  fi
+  [ -f "$MKLROOT/include/mkl.h" ] && [ -e "$MKLROOT/lib/libmkl_rt.so" ] \
+    || die "Intel oneMKL no aparece en $MKLROOT tras instalarlo (exporta MKLROOT) o usa USE_MKL=0"
+}
+
 # =============================================================================
 step_check() {
   log "Comprobando entorno"
@@ -89,10 +102,7 @@ step_check() {
   [ -f /usr/include/sqlite3ext.h ] || die "falta sqlite3ext.h (paquete 'sqlite')"
   [ -f /usr/include/vulkan/vulkan.h ] || die "falta vulkan-headers"
   command -v glslc >/dev/null || die "falta glslc (paquete 'shaderc')"
-  if [ "$USE_MKL" = 1 ]; then
-    [ -f "$MKLROOT/include/mkl.h" ] && [ -e "$MKLROOT/lib/libmkl_rt.so" ] \
-      || die "falta Intel oneMKL en $MKLROOT (sudo pacman -S intel-oneapi-mkl) o usa USE_MKL=0"
-  fi
+  ensure_mkl
   local flags; flags="$(grep -m1 '^flags' /proc/cpuinfo || true)"
   for f in avx2 avx_vnni; do
     grep -qw "$f" <<<"$flags" || warn "la CPU no declara '$f' (¿no es un Core Ultra 9 285H?)"
@@ -119,7 +129,7 @@ build_llama() {
   # librería en tiempo de ejecución por /etc/ld.so.conf.d/intel-oneapi-mkl.conf.
   local blas=(-DGGML_BLAS=OFF)
   if [ "$USE_MKL" = 1 ]; then
-    [ -e "$MKLROOT/lib/libmkl_rt.so" ] || die "falta $MKLROOT/lib/libmkl_rt.so (sudo pacman -S intel-oneapi-mkl) o usa USE_MKL=0"
+    ensure_mkl
     blas=(-DGGML_BLAS=ON -DGGML_BLAS_VENDOR=Intel10_64_dyn
           -DBLAS_LIBRARIES="$MKLROOT/lib/libmkl_rt.so" -DBLAS_INCLUDE_DIRS="$MKLROOT/include")
   fi
