@@ -58,6 +58,7 @@
     "vulkan-icd-loader",
     "vulkan-tools",
     "level-zero-loader",
+    "intel-oneapi-mkl",
     "intel-npu-driver",
     "bluez",
     "bluez-utils",

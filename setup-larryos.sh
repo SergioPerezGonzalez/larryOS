@@ -5,12 +5,17 @@
 #
 #   ./setup-larryos.sh [paso ...]        pasos: check build models config services hermes verify
 #   ./setup-larryos.sh                   = todos, en ese orden
+#   ./setup-larryos.sh upgrade           migra Qwen3.6 -> Qwen4-35B-A3B UD-IQ3_XXS (descarga, models.env, config, reinicio)
+#   ./setup-larryos.sh build upgrade     igual, recompilando antes llama.cpp (p. ej. para activar oneMKL)
 #
 # Variables de entorno útiles (todas opcionales):
 #   LARRY_HOME   raíz de datos            (def. ~/.local/share/larryos)
 #   EMB_DEVICE   NPU | GPU | CPU          (def. NPU)   dispositivo de embeddings
 #   SKIP_CHECKS=1  no abortar si faltan NPU/Vulkan (p. ej. al probar en otra máquina)
 #   SKIP_HERMES=1  no instalar Hermes Agent
+#   USE_MKL=0      compilar llama.cpp sin Intel oneMKL (def. 1: BLAS de CPU con oneMKL)
+#   LLAMA_BATCH / LLAMA_UBATCH   batch lógico/físico (def. 4096/1024 = doble del valor por defecto de llama.cpp)
+#   PURGE_OLD=1    en 'upgrade', borrar la carpeta del Qwen3.6 anterior tras migrar
 # =============================================================================
 set -Eeuo pipefail
 trap 'echo "ERROR en la línea $LINENO: $BASH_COMMAND" >&2' ERR
@@ -25,7 +30,11 @@ LLAMA_SWAP_TAG="${LLAMA_SWAP_TAG:-v275}"
 HERMES_INSTALL_URL="https://hermes-agent.nousresearch.com/install.sh"
 
 # ---- Modelos ----------------------------------------------------------------
-QWEN_REPO="unsloth/Qwen3.6-35B-A3B-GGUF";                 QWEN_PATTERN="*UD-IQ4_XS*"
+QWEN_REPO="unsloth/Qwen4-35B-A3B-GGUF";                   QWEN_QUANT="UD-IQ3_XXS"
+# Dos shards en la MISMA carpeta y sin renombrar: llama.cpp se apunta al 00001 y carga el 00002 solo.
+QWEN_SHARD1="Qwen4-35B-A3B-${QWEN_QUANT}-00001-of-00002.gguf"
+QWEN_SHARD2="Qwen4-35B-A3B-${QWEN_QUANT}-00002-of-00002.gguf"
+QWEN_DIRNAME="qwen4-35b-a3b"; QWEN_OLD_DIRNAME="qwen3.6-35b-a3b"
 RERANK_REPO="ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF";     RERANK_PATTERN="*.gguf"
 GRANITE_REPO="lmstudio-community/granite-4.0-h-micro-GGUF"
 GRANITE_QUANT="${GRANITE_QUANT:-Q6_K}";                    GRANITE_PATTERN="*${GRANITE_QUANT}*"
@@ -34,6 +43,11 @@ EMB_DEVICE="${EMB_DEVICE:-NPU}"
 EMB_MAXLEN="${EMB_MAXLEN:-512}"          # forma estática: [1, EMB_MAXLEN]
 EMB_DIM=1024                             # dimensión nativa de Qwen3-Embedding-0.6B
 MAIN_CTX="${MAIN_CTX:-131072}"
+# Batch lógico (-b) y físico (-ub): el doble de los valores por defecto de llama.cpp (2048/512)
+# para acelerar el procesamiento de contexto (prompt processing) en flujos agénticos.
+LLAMA_BATCH="${LLAMA_BATCH:-4096}"; LLAMA_UBATCH="${LLAMA_UBATCH:-1024}"
+# Intel oneMKL (paquete 'intel-oneapi-mkl') como backend BLAS de CPU.
+USE_MKL="${USE_MKL:-1}"; MKLROOT="${MKLROOT:-/opt/intel/oneapi/mkl/latest}"
 
 # ---- Rutas ------------------------------------------------------------------
 LARRY_HOME="${LARRY_HOME:-$HOME/.local/share/larryos}"
@@ -75,6 +89,10 @@ step_check() {
   [ -f /usr/include/sqlite3ext.h ] || die "falta sqlite3ext.h (paquete 'sqlite')"
   [ -f /usr/include/vulkan/vulkan.h ] || die "falta vulkan-headers"
   command -v glslc >/dev/null || die "falta glslc (paquete 'shaderc')"
+  if [ "$USE_MKL" = 1 ]; then
+    [ -f "$MKLROOT/include/mkl.h" ] && [ -e "$MKLROOT/lib/libmkl_rt.so" ] \
+      || die "falta Intel oneMKL en $MKLROOT (sudo pacman -S intel-oneapi-mkl) o usa USE_MKL=0"
+  fi
   local flags; flags="$(grep -m1 '^flags' /proc/cpuinfo || true)"
   for f in avx2 avx_vnni; do
     grep -qw "$f" <<<"$flags" || warn "la CPU no declara '$f' (¿no es un Core Ultra 9 285H?)"
@@ -91,12 +109,23 @@ make_dirs() { mkdir -p "$SRC" "$BIN" "$LIB" "$MODELS" "$DB_DIR" "$CACHE/ov" "$DL
 
 # =============================================================================
 build_llama() {
-  log "Compilando llama.cpp @ ${LLAMA_CPP_REF:0:10} (Vulkan + native, estático)"
+  log "Compilando llama.cpp @ ${LLAMA_CPP_REF:0:10} (Vulkan + native, estático, oneMKL=${USE_MKL})"
   local d="$SRC/llama.cpp"
   [ -d "$d/.git" ] || git clone --filter=blob:none "$LLAMA_CPP_REPO" "$d"
   git -C "$d" fetch --quiet origin "$LLAMA_CPP_REF" 2>/dev/null || git -C "$d" fetch --quiet origin
   git -C "$d" checkout --quiet "$LLAMA_CPP_REF"
-  cmake -S "$d" -B "$d/build" -G Ninja \
+  # oneMKL vía mkl_rt (Intel10_64_dyn) con gcc: el hilo de MKL se fija en ejecución con
+  # MKL_THREADING_LAYER=GNU (mismo runtime OpenMP que ggml-cpu). El enlazador encuentra la
+  # librería en tiempo de ejecución por /etc/ld.so.conf.d/intel-oneapi-mkl.conf.
+  local blas=(-DGGML_BLAS=OFF)
+  if [ "$USE_MKL" = 1 ]; then
+    [ -e "$MKLROOT/lib/libmkl_rt.so" ] || die "falta $MKLROOT/lib/libmkl_rt.so (sudo pacman -S intel-oneapi-mkl) o usa USE_MKL=0"
+    blas=(-DGGML_BLAS=ON -DGGML_BLAS_VENDOR=Intel10_64_dyn
+          -DBLAS_LIBRARIES="$MKLROOT/lib/libmkl_rt.so" -DBLAS_INCLUDE_DIRS="$MKLROOT/include")
+  fi
+  rm -f "$d/build/CMakeCache.txt"   # cambiar USE_MKL entre ejecuciones exige reconfigurar
+  MKLROOT="$MKLROOT" cmake -S "$d" -B "$d/build" -G Ninja \
+    "${blas[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_FLAGS="-O3 -march=native" -DCMAKE_CXX_FLAGS="-O3 -march=native" \
     -DGGML_VULKAN=ON -DGGML_NATIVE=ON \
@@ -105,6 +134,10 @@ build_llama() {
   cmake --build "$d/build" --target llama-server llama-bench -j "$(nproc)"
   install -m755 "$d/build/bin/llama-server" "$d/build/bin/llama-bench" "$BIN/"
   "$LLAMA_SERVER" --version 2>&1 | head -n2 || true
+  if [ "$USE_MKL" = 1 ]; then
+    "$LLAMA_SERVER" --list-devices 2>&1 | grep -q 'MKL' && log "Backend BLAS oneMKL activo" \
+      || warn "llama-server no lista el backend MKL (revisa la salida de cmake: 'BLAS found')"
+  fi
 }
 
 build_sqlite_vec() {
@@ -173,10 +206,28 @@ export_embedding() {
   EMB_DIR="$out"
 }
 
+fetch_qwen() {  # descarga los 2 shards a $MODELS/$QWEN_DIRNAME (planos, sin renombrar) y fija QWEN_GGUF al 00001
+  local dst="$MODELS/$QWEN_DIRNAME" s
+  if [ -s "$dst/$QWEN_SHARD1" ] && [ -s "$dst/$QWEN_SHARD2" ]; then
+    log "Qwen4 ${QWEN_QUANT} ya descargado en $dst"
+  else
+    log "Descargando $QWEN_REPO ($QWEN_QUANT, 2 shards)"
+    HF_HUB_ENABLE_HF_TRANSFER=1 "$VENV/bin/hf" download "$QWEN_REPO" \
+        "$QWEN_QUANT/$QWEN_SHARD1" "$QWEN_QUANT/$QWEN_SHARD2" --local-dir "$dst" >&2
+    # En el repo los shards viven en la subcarpeta $QWEN_QUANT/: se mueven (mismo nombre) a $dst.
+    for s in "$QWEN_SHARD1" "$QWEN_SHARD2"; do
+      [ -f "$dst/$QWEN_QUANT/$s" ] && mv -f "$dst/$QWEN_QUANT/$s" "$dst/$s"
+    done
+    rmdir "$dst/$QWEN_QUANT" 2>/dev/null || true
+  fi
+  for s in "$QWEN_SHARD1" "$QWEN_SHARD2"; do [ -s "$dst/$s" ] || die "falta el shard $dst/$s"; done
+  QWEN_GGUF="$dst/$QWEN_SHARD1"
+}
+
 step_models() {
   [ -x "$VENV/bin/hf" ] || die "falta el entorno OpenVINO: ejecuta primero el paso 'build'"
   log "Descargando modelos GGUF"
-  QWEN_GGUF="$(hf_fetch "$QWEN_REPO" "$QWEN_PATTERN" "$MODELS/qwen3.6-35b-a3b")"
+  fetch_qwen
   GRANITE_GGUF="$(hf_fetch "$GRANITE_REPO" "$GRANITE_PATTERN" "$MODELS/granite-4.0-h-micro")"
   RERANK_GGUF="$(hf_fetch "$RERANK_REPO" "$RERANK_PATTERN" "$MODELS/qwen3-reranker-0.6b")"
   for f in "$QWEN_GGUF" "$GRANITE_GGUF" "$RERANK_GGUF"; do [ -s "$f" ] || die "descarga vacía: $f"; done
@@ -517,6 +568,414 @@ EOF
 }
 
 # =============================================================================
+# Skills de agentes (BAML -> GBNF). Añadir una skill = 'larry-skill add f.baml': solo escribe en
+# $LARRY_HOME/skills. NUNCA toca SOUL.md / system prompt ni la lista de tools de Hermes.
+write_skills() {
+  log "Instalando sistema de skills (BAML, entrada TOON, salida JSON vía GBNF)"
+  local sd="$LARRY_HOME/skills"; mkdir -p "$sd"
+  cat > "$LIB/larry_skills.py" <<'PY'
+#!/usr/bin/env python3
+"""Skills de LarryOS: ficheros BAML (subconjunto) en $LARRY_HOME/skills/*.baml.
+  larry-skill list | lint [FILE] | add FILE | rm NAME | grammar [NAME] | run [--skill N] [--allow a,b] [--input JSON|-] TASK | mcp
+Reglas fijas:
+  - salida SIEMPRE JSON (gramatica GBNF generada desde la clase de salida -> logit masking)
+  - entrada SIEMPRE TOON (el JSON de entrada se codifica a TOON antes de llegar al modelo)
+  - anadir/quitar una skill NUNCA toca el system prompt: solo escribe en el directorio de skills;
+    el agente ve una unica tool fija (larryskill_run) y ninguna skill viaja en su contexto
+  - el router elige la skill con una gramatica GBNF cuyo enum son solo las skills permitidas;
+    el ejecutor recibe solo la skill elegida -> el modelo no puede mencionar skills no usadas
+  - glosario: una palabra por idea; lint rechaza sinonimos prohibidos"""
+import argparse, json, os, re, shutil, sys, textwrap, urllib.request
+
+HOME   = os.environ.get("LARRY_HOME", os.path.expanduser("~/.local/share/larryos"))
+SKILLS = os.environ.get("LARRY_SKILLS", os.path.join(HOME, "skills"))
+API    = os.environ.get("LARRY_API", "http://127.0.0.1:8080")
+ROUTER_MODEL = os.environ.get("LARRY_SKILL_ROUTER", "aux")
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+
+# ---------------------------------------------------------------- TOON (encoder)
+_NUM = re.compile(r"^-?\d+(\.\d+)?([eE][+-]?\d+)?$")
+
+def _toon_str(s):
+    if (s == "" or s != s.strip() or s in ("true", "false", "null") or _NUM.match(s)
+            or s.startswith("- ") or any(ch in s for ch in ',:"\\[]{}\n\r\t#')):
+        return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + '"'
+    return s
+
+def _toon_prim(v):
+    if v is None: return "null"
+    if v is True: return "true"
+    if v is False: return "false"
+    if isinstance(v, (int, float)): return json.dumps(v)
+    return _toon_str(str(v))
+
+def _is_prim(v): return v is None or isinstance(v, (str, int, float, bool))
+
+def _toon_key(k): return k if re.match(r"^[A-Za-z_][A-Za-z0-9_.]*$", k) else json.dumps(k)
+
+def _toon(obj, ind, out, key=None):
+    pad = "  " * ind
+    head = f"{pad}{_toon_key(key)}" if key is not None else pad
+    if isinstance(obj, dict):
+        if key is not None:
+            out.append(f"{head}:" if obj else f"{head}: {{}}")
+            ind += 1
+        for k, v in obj.items():
+            _toon(v, ind, out, str(k))
+    elif isinstance(obj, list):
+        n = len(obj)
+        if all(_is_prim(x) for x in obj):
+            out.append(f"{head}[{n}]:" + ((" " + ",".join(_toon_prim(x) for x in obj)) if obj else ""))
+        elif (all(isinstance(x, dict) and x and all(_is_prim(v) for v in x.values()) for x in obj)
+              and len({tuple(x.keys()) for x in obj}) == 1):
+            cols = list(obj[0].keys())
+            out.append(f"{head}[{n}]{{{','.join(_toon_key(c) for c in cols)}}}:")
+            for x in obj:
+                out.append("  " * (ind + 1) + ",".join(_toon_prim(x[c]) for c in cols))
+        else:
+            out.append(f"{head}[{n}]:")
+            for x in obj:
+                if _is_prim(x):
+                    out.append("  " * (ind + 1) + "- " + _toon_prim(x))
+                else:
+                    sub = []
+                    _toon(x, ind + 2, sub)
+                    first = sub[0].lstrip() if sub else ""
+                    out.append("  " * (ind + 1) + "- " + first)
+                    out.extend(sub[1:])
+    else:
+        out.append(f"{head}: {_toon_prim(obj)}" if key is not None else pad + _toon_prim(obj))
+
+def to_toon(obj):
+    out = []
+    _toon(obj, 0, out)
+    return "\n".join(out)
+
+# ---------------------------------------------------------------- BAML (subconjunto)
+# Soportado: comentarios //, "// desc: ..." (descripcion de la skill), class X { campo tipo },
+# tipos string|int|float|bool|ClaseX|T[]|T?, una function nombre(input: In) -> Out { client c  prompt #"..."# }
+TYPE_RE = re.compile(r"^([A-Za-z_]\w*)(\[\])?(\?)?$")
+PRIMS = {"string", "int", "float", "bool"}
+SYSTEM_RE = re.compile(r'_\.role\(\s*"system"\s*\)|role\s*:\s*system', re.I)
+
+class SkillError(Exception): pass
+
+def parse_baml(text, src="<baml>"):
+    desc = " ".join(m.group(1).strip() for m in re.finditer(r"^\s*//\s*desc:\s*(.+)$", text, re.M))
+    prompts = {}
+    def stash(m):
+        prompts[len(prompts)] = m.group(1)
+        return f'prompt __P{len(prompts) - 1}__'
+    body = re.sub(r'prompt\s+#"(.*?)"#', stash, text, flags=re.S)
+    body = re.sub(r"//[^\n]*", "", body)
+    classes = {}
+    for m in re.finditer(r"\bclass\s+(\w+)\s*\{(.*?)\}", body, re.S):
+        fields = {}
+        for line in m.group(2).splitlines():
+            line = re.sub(r"@\w+\([^)]*\)", "", line).strip()
+            if not line: continue
+            parts = line.split()
+            if len(parts) != 2 or not TYPE_RE.match(parts[1]):
+                raise SkillError(f"{src}: campo invalido en class {m.group(1)}: '{line}'")
+            fields[parts[0]] = parts[1]
+        classes[m.group(1)] = fields
+    fns = list(re.finditer(r"\bfunction\s+(\w+)\s*\(\s*(\w+)\s*:\s*(\w+)\s*\)\s*->\s*(\w+)\s*\{(.*?)\}", body, re.S))
+    if len(fns) != 1: raise SkillError(f"{src}: se espera exactamente 1 function, hay {len(fns)}")
+    f = fns[0]
+    pm = re.search(r"prompt __P(\d+)__", f.group(5))
+    cm = re.search(r"\bclient\s+(\w+)", f.group(5))
+    if not pm: raise SkillError(f"{src}: la function no tiene prompt #\"...\"#")
+    sk = {"name": f.group(1), "arg": f.group(2), "in": f.group(3), "out": f.group(4),
+          "client": cm.group(1) if cm else "main", "prompt": prompts[int(pm.group(1))],
+          "desc": desc, "classes": classes, "src": src}
+    for c in (sk["in"], sk["out"]):
+        if c not in classes: raise SkillError(f"{src}: falta class {c}")
+    for cname, fields in classes.items():
+        for fname, t in fields.items():
+            base = TYPE_RE.match(t).group(1)
+            if base not in PRIMS and base not in classes:
+                raise SkillError(f"{src}: tipo desconocido {cname}.{fname}: {t}")
+    return sk
+
+def load_glossary():
+    p = os.path.join(SKILLS, "glossary.json")
+    if not os.path.exists(p): return {}
+    with open(p, encoding="utf-8") as f: return json.load(f)
+
+def lint(text, src="<baml>"):
+    errors = []
+    try: sk = parse_baml(text, src)
+    except SkillError as e: return None, [str(e)]
+    if not NAME_RE.match(sk["name"]): errors.append(f"nombre invalido '{sk['name']}' (usa [a-z][a-z0-9_]*)")
+    if not sk["desc"]: errors.append("falta '// desc: ...'")
+    if "{{ input }}" not in sk["prompt"]: errors.append("el prompt debe contener {{ input }} (entrada TOON)")
+    if "{{ ctx.output_format }}" not in sk["prompt"]: errors.append("el prompt debe contener {{ ctx.output_format }} (salida JSON)")
+    if SYSTEM_RE.search(text): errors.append("prohibido: la skill no puede usar el rol system (no se toca el system prompt)")
+    low = text.lower()
+    for canon, syns in load_glossary().items():
+        for s in syns:
+            if re.search(rf"(?<![\w-]){re.escape(s.lower())}(?![\w-])", low):
+                errors.append(f"sinonimo '{s}' prohibido: usa '{canon}'")
+    return sk, errors
+
+def load_skills():
+    out = {}
+    if not os.path.isdir(SKILLS): return out
+    for fn in sorted(os.listdir(SKILLS)):
+        if not fn.endswith(".baml"): continue
+        p = os.path.join(SKILLS, fn)
+        with open(p, encoding="utf-8") as f:
+            sk, errs = lint(f.read(), p)
+        if sk and not errs: out[sk["name"]] = sk
+        else: print(json.dumps({"warn": "skill ignorada", "file": p, "errors": errs}), file=sys.stderr)
+    return out
+
+# ---------------------------------------------------------------- GBNF (logit masking)
+GBNF_BASE = r'''ws ::= [ \t\n]{0,2}
+string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F]{4} ) )* "\""
+int ::= "-"? [0-9]{1,15}
+float ::= "-"? [0-9]{1,15} ( "." [0-9]{1,15} )?
+bool ::= "true" | "false"
+'''
+
+def _lit(s): return json.dumps(s)  # literal GBNF entre comillas (mismo escapado que JSON)
+
+def _type_rule(t):
+    base, arr, opt = TYPE_RE.match(t).groups()
+    r = base if base in PRIMS else f"c-{base.lower()}"
+    if arr: r = f'"[" ws ( {r} ( ws "," ws {r} )* )? ws "]"'
+    if opt: r = f'( {r} | "null" )'
+    return r
+
+def gbnf_output(sk):
+    rules = []
+    for cname, fields in sk["classes"].items():
+        parts = []
+        for i, (fname, t) in enumerate(fields.items()):
+            sep = '"," ws ' if i else ""
+            parts.append(f'{sep}{_lit(_lit(fname))} ws ":" ws {_type_rule(t)} ws')
+        rules.append(f'c-{cname.lower()} ::= "{{" ws {" ".join(parts)} "}}"')
+    return f"root ::= c-{sk['out'].lower()}\n" + "\n".join(rules) + "\n" + GBNF_BASE
+
+def gbnf_router(names):
+    alts = " | ".join(_lit(_lit(n)) for n in list(names) + ["none"])
+    return f'root ::= "{{" ws "\\"skill\\"" ws ":" ws ( {alts} ) ws "}}"\nws ::= [ \\t\\n]{{0,2}}\n'
+
+def output_format(sk):
+    def shape(cname):
+        return "{" + ",".join(f"{k}:{shape(TYPE_RE.match(t).group(1)) if TYPE_RE.match(t).group(1) in sk['classes'] else TYPE_RE.match(t).group(1)}{'[]' if '[]' in t else ''}{'?' if t.endswith('?') else ''}" for k, t in sk["classes"][cname].items()) + "}"
+    return "JSON " + shape(sk["out"])
+
+# ---------------------------------------------------------------- inferencia
+def chat(model, content, grammar, max_tokens=2048, timeout=900):
+    payload = {"model": model, "messages": [{"role": "user", "content": content}],   # sin rol system
+               "grammar": grammar, "temperature": 0.2, "max_tokens": max_tokens,
+               "chat_template_kwargs": {"enable_thinking": False}}
+    r = urllib.request.Request(API + "/v1/chat/completions", json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=timeout) as f:
+        return json.load(f)["choices"][0]["message"]["content"]
+
+def route(task, skills, allow):
+    names = [n for n in skills if not allow or n in allow]
+    if not names: return "none"
+    menu = {"task": task, "skills": [{"name": n, "desc": skills[n]["desc"]} for n in names]}
+    q = "pick 1 skill for task. no skill fit -> none.\n" + to_toon(menu) + "\nout: JSON {skill}"
+    return json.loads(chat(ROUTER_MODEL, q, gbnf_router(names), max_tokens=32, timeout=300))["skill"]
+
+def render(sk, data):
+    return (textwrap.dedent(sk["prompt"]).strip().replace("{{ input }}", to_toon(data))
+            .replace("{{ ctx.output_format }}", output_format(sk)))
+
+def run(task, data=None, skill=None, allow=None):
+    skills = load_skills()
+    allow = [a for a in (allow or []) if a]
+    if skill and skill not in skills: return {"ok": False, "error": f"skill desconocida: {skill}"}
+    name = skill or route(task, skills, allow)
+    if name == "none": return {"ok": True, "skill": "none", "out": None}
+    sk = skills[name]
+    inp = dict(data or {})
+    in_fields = sk["classes"][sk["in"]]
+    if "task" in in_fields: inp.setdefault("task", task)
+    missing = [k for k, t in in_fields.items() if k not in inp and not t.endswith("?")]
+    if missing: return {"ok": False, "skill": name, "error": f"faltan campos de entrada: {missing}"}
+    raw = chat(sk["client"], render(sk, {k: inp[k] for k in in_fields if k in inp}), gbnf_output(sk))
+    return {"ok": True, "skill": name, "out": json.loads(raw)}
+
+# ---------------------------------------------------------------- MCP stdio
+TOOL = {
+    "name": "larryskill_run",
+    "description": ("Run 1 LarryOS skill. Router pick skill. Out = JSON. "
+                    "task: what to do. input: object with skill fields (sent as TOON). "
+                    "skill: optional fixed skill name. allow: optional skill name list."),
+    "inputSchema": {"type": "object", "properties": {
+        "task": {"type": "string"}, "input": {"type": "object"},
+        "skill": {"type": "string"}, "allow": {"type": "array", "items": {"type": "string"}}},
+        "required": ["task"]},
+}
+
+def mcp():
+    def send(o): sys.stdout.write(json.dumps(o, ensure_ascii=False) + "\n"); sys.stdout.flush()
+    for line in sys.stdin:
+        try: msg = json.loads(line)
+        except Exception: continue  # noqa: BLE001
+        mid, method = msg.get("id"), msg.get("method", "")
+        if mid is None: continue
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                                                          "serverInfo": {"name": "larryskills", "version": "1.0.0"}}})
+        elif method == "ping": send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        elif method == "tools/list": send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [TOOL]}})
+        elif method == "tools/call":
+            a = (msg.get("params") or {}).get("arguments") or {}
+            try: res = run(str(a.get("task", "")), a.get("input"), a.get("skill"), a.get("allow"))
+            except BaseException as e: res = {"ok": False, "error": str(e)}  # noqa: BLE001
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                                                          "isError": not res.get("ok")}})
+        else: send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}})
+
+# ---------------------------------------------------------------- CLI
+def main():
+    ap = argparse.ArgumentParser(prog="larry-skill"); sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("list"); sp.add_parser("mcp")
+    l = sp.add_parser("lint"); l.add_argument("file", nargs="?")
+    a = sp.add_parser("add"); a.add_argument("file")
+    r = sp.add_parser("rm"); r.add_argument("name")
+    g = sp.add_parser("grammar"); g.add_argument("name", nargs="?")
+    x = sp.add_parser("run"); x.add_argument("task"); x.add_argument("--skill"); x.add_argument("--allow", default="")
+    x.add_argument("--input", help="JSON o '-' para stdin")
+    ns = ap.parse_args()
+    out = lambda o: print(json.dumps(o, ensure_ascii=False))
+    if ns.cmd == "mcp": return mcp()
+    if ns.cmd == "list":
+        return out({"skills": [{"name": n, "desc": s["desc"], "in": s["in"], "out": s["out"]} for n, s in load_skills().items()]})
+    if ns.cmd == "lint":
+        files = [ns.file] if ns.file else [os.path.join(SKILLS, f) for f in sorted(os.listdir(SKILLS)) if f.endswith(".baml")]
+        res = []
+        for p in files:
+            with open(p, encoding="utf-8") as f: _, errs = lint(f.read(), p)
+            res.append({"file": p, "ok": not errs, "errors": errs})
+        out({"ok": all(r["ok"] for r in res), "files": res}); sys.exit(0 if all(r["ok"] for r in res) else 1)
+    if ns.cmd == "add":   # solo escribe en SKILLS: el system prompt y la lista de tools no cambian
+        with open(ns.file, encoding="utf-8") as f: text = f.read()
+        sk, errs = lint(text, ns.file)
+        if errs: out({"ok": False, "errors": errs}); sys.exit(1)
+        os.makedirs(SKILLS, exist_ok=True)
+        dst = os.path.join(SKILLS, sk["name"] + ".baml"); shutil.copyfile(ns.file, dst)
+        return out({"ok": True, "skill": sk["name"], "file": dst})
+    if ns.cmd == "rm":
+        if not NAME_RE.match(ns.name): out({"ok": False, "error": "nombre invalido"}); sys.exit(1)
+        p = os.path.join(SKILLS, ns.name + ".baml")
+        if os.path.exists(p): os.remove(p)
+        return out({"ok": True, "removed": ns.name})
+    if ns.cmd == "grammar":
+        sk = load_skills()
+        if ns.name:
+            if ns.name not in sk: out({"ok": False, "error": f"skill desconocida: {ns.name}"}); sys.exit(1)
+            return print(gbnf_output(sk[ns.name]), end="")
+        return print(gbnf_router(list(sk)), end="")
+    if ns.cmd == "run":
+        data = json.loads(sys.stdin.read() if ns.input == "-" else ns.input) if ns.input else None
+        res = run(ns.task, data, ns.skill, ns.allow.split(","))
+        out(res); sys.exit(0 if res.get("ok") else 1)
+
+if __name__ == "__main__":
+    main()
+PY
+  cat > "$sd/glossary.json" <<'JSON'
+{
+  "drop":   ["remove", "delete", "strip", "cut", "eliminate", "discard", "omit"],
+  "keep":   ["preserve", "retain", "maintain"],
+  "change": ["modify", "alter", "edit", "patch", "diff-change"],
+  "fix":    ["repair", "resolve", "correct"],
+  "task":   ["job", "request", "assignment"],
+  "rule":   ["law", "guideline", "policy"],
+  "code":   ["snippet", "source"],
+  "test":   ["spec", "check"]
+}
+JSON
+  cat > "$sd/caveman.baml" <<'BAML'
+// desc: compress text. drop fat. keep payload exact. base: JuliusBrussee/caveman
+class CavemanIn {
+  text string
+}
+class CavemanOut {
+  text string
+}
+function caveman(input: CavemanIn) -> CavemanOut {
+  client main
+  prompt #"
+    skill caveman
+    rule:
+      drop: article, filler, greeting, hedge, closer, recap
+      keep exact: code, path, command, number, unit, error, name, negation
+      1 idea / line. max 20 word / line. fragment ok
+      short word > long word. no invented abbreviation
+      language out = language in
+      meaning > compression
+    in:
+    {{ input }}
+    out: {{ ctx.output_format }}
+  "#
+}
+BAML
+  cat > "$sd/ponytail.baml" <<'BAML'
+// desc: code task -> smallest change that fully fix task. base: DietrichGebert/ponytail
+class PonytailIn {
+  task string
+  code string?
+  level string?
+}
+class PonytailOut {
+  change string
+  touch string[]
+  skip string[]
+  risk string[]
+  test string?
+}
+function ponytail(input: PonytailIn) -> PonytailOut {
+  client main
+  prompt #"
+    skill ponytail
+    level: lite | full | ultra. no level -> full
+    step:
+      1 read task + code. touch = every place change must reach: caller, test, fixture, config, export
+      2 pick first option that fully work:
+        a need exist? no -> skip
+        b in code already? -> reuse
+        c stdlib / platform? -> use
+        d dependency installed? -> use. never add dependency for few line
+        e 1 line clear? -> 1 line
+        f else minimum code
+    rule:
+      lazy on change size, never on change scope: change every caller, test, fixture it break
+      no abstraction, wrapper, option, config, "for later" code
+      drop > add. keep codebase structure
+      bug -> fix root cause 1 time in shared code
+      new branch, loop, parser, money, security -> 1 small test
+      known limit -> comment "shortcut: <limit>, <when upgrade>"
+      never drop: validation at trust boundary, error handling vs data loss, security, accessibility
+      level lite: change = task as asked + name smaller option in skip
+      level ultra: question task first. part need not justify -> skip
+    field:
+      change: diff or exact change
+      skip: what not built, 1 line each
+      risk: real failure only
+    in:
+    {{ input }}
+    out: {{ ctx.output_format }}
+  "#
+}
+BAML
+  cat > "$BIN/larry-skill" <<EOF
+#!/usr/bin/env bash
+export LARRY_HOME="$LARRY_HOME" LARRY_API="http://${LISTEN}"
+exec /usr/bin/python3 "$LIB/larry_skills.py" "\$@"
+EOF
+  chmod 755 "$BIN/larry-skill" "$LIB/larry_skills.py"
+  "$BIN/larry-skill" lint >/dev/null || die "las skills incluidas no pasan el lint"
+}
+
+# =============================================================================
 detect_vulkan_device() {
   VK_DEV="$("$LLAMA_SERVER" --list-devices 2>&1 | grep -oE '^ *Vulkan[0-9]+' | tr -d ' ' | head -n1 || true)"
   if [ -z "$VK_DEV" ]; then
@@ -527,12 +986,12 @@ detect_vulkan_device() {
 
 write_llama_swap_config() {
   detect_topology; detect_vulkan_device; load_models_env
-  local main_t="$P_N" aux_t=$(( P_N > 4 ? 4 : P_N )) rr_t=2
+  local main_t=2 aux_t=$(( P_N > 4 ? 4 : P_N )) rr_t=2   # main: todo en iGPU, 2 hilos bastan
   log "Generando $CFG_DIR/llama-swap.yaml  (iGPU=$VK_DEV | P-cores=$P_CPUS ($P_N) | E-cores=$E_CPUS ($E_N))"
   # Nota: \${PORT} se escribe literal: lo sustituye llama-swap en tiempo de ejecución.
   cat > "$CFG_DIR/llama-swap.yaml" <<EOF
 # Generado por setup-larryos.sh — editable. Validar: llama-swap -config <este> -validate
-healthCheckTimeout: 900     # 1er arranque: compilación del blob de la NPU / carga de 18 GB
+healthCheckTimeout: 900     # 1er arranque: compilación del blob de la NPU / carga de ~29 GB
 logLevel: info
 startPort: ${PORT_BASE}
 sendLoadingState: true
@@ -541,6 +1000,7 @@ macros:
   "llama": "${LLAMA_SERVER} --host 127.0.0.1 --port \${PORT}"
   "kv": "-fa on -ctk q8_0 -ctv q4_0"
   "cache": "--cache-reuse 256 --no-context-shift --ctx-checkpoints 16 --cache-ram 2048"
+  "batch": "-b ${LLAMA_BATCH} -ub ${LLAMA_UBATCH}"
 
 models:
   # --- NPU: embeddings (OpenVINO, INT8 simétrico, forma estática) -------------
@@ -549,10 +1009,10 @@ models:
     cmd: |
       ${VENV}/bin/python ${LIB}/larry_embed_server.py --host 127.0.0.1 --port \${PORT}
     env:
-- "LARRY_EMB_MODEL_DIR=${EMB_DIR}"
-- "LARRY_EMB_DEVICE=${EMB_DEVICE}"
-- "LARRY_EMB_MAXLEN=${EMB_MAXLEN}"
-- "LARRY_EMB_CACHE=${CACHE}/ov"
+      - "LARRY_EMB_MODEL_DIR=${EMB_DIR}"
+      - "LARRY_EMB_DEVICE=${EMB_DEVICE}"
+      - "LARRY_EMB_MAXLEN=${EMB_MAXLEN}"
+      - "LARRY_EMB_CACHE=${CACHE}/ov"
     checkEndpoint: /health
 
   # --- CPU (E-cores): reranker -------------------------------------------------
@@ -574,20 +1034,25 @@ models:
       \${llama}
       -m ${GRANITE_GGUF}
       -ngl 0 -dev none
-      \${kv} \${cache}
+      \${kv} \${cache} \${batch}
       -c ${MAIN_CTX} -np 1 --jinja
       -t ${aux_t} -Cr ${P_CPUS} --cpu-strict 0
     checkEndpoint: /health
 
-  # --- iGPU completo: modelo principal -----------------------------------------
-  # Todas las capas (atención, KV cache, densas y expertos MoE) en la iGPU Vulkan.
+  # --- SOLO iGPU: modelo principal MoE -----------------------------------------
+  # Todas las capas (atención, KV cache, densas y expertos MoE) en la iGPU Vulkan:
+  #   -dev ${VK_DEV}  único dispositivo     -ngl 999  todas las capas
+  #   -fit off        llama.cpp no mueve capas/expertos a CPU si falta memoria: falla en su lugar
+  #   sin -cmoe/-ncmoe/-ot ni -nkvo         ningún tensor ni la KV cache en CPU
+  # Los hilos de CPU solo atienden tokenización/muestreo.
+  # -m apunta al shard 00001; llama.cpp abre el 00002 desde la misma carpeta.
   "main":
-    name: "Qwen3.6-35B-A3B IQ4_XS (iGPU)"
+    name: "Qwen4-35B-A3B ${QWEN_QUANT} (iGPU)"
     cmd: |
       \${llama}
       -m ${QWEN_GGUF}
-      -dev ${VK_DEV} -ngl 999
-      \${kv} \${cache}
+      -dev ${VK_DEV} -ngl 999 -fit off
+      \${kv} \${cache} \${batch}
       -c ${MAIN_CTX} -np 1 --jinja
       -t ${main_t} -Cr ${P_CPUS} --cpu-strict 0
     checkEndpoint: /health
@@ -628,6 +1093,9 @@ Type=simple
 ExecStart=${BIN}/llama-swap -config ${CFG_DIR}/llama-swap.yaml -listen ${LISTEN} -watch-config
 Environment=HOME=%h
 Environment=LARRY_HOME=${LARRY_HOME}
+# oneMKL (mkl_rt): runtime OpenMP de GNU, como ggml-cpu; interfaz LP64.
+Environment=MKL_THREADING_LAYER=GNU
+Environment=MKL_INTERFACE_LAYER=LP64
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30
@@ -644,7 +1112,7 @@ EOF
 
 step_config() {
   load_models_env
-  write_embed_server; write_memory_cli
+  write_embed_server; write_memory_cli; write_skills
   write_llama_swap_config
   if ! "$BIN/llama-swap" -config "$CFG_DIR/llama-swap.yaml" -validate; then die "llama-swap rechaza la configuración generada"; fi
   "$BIN/larry-memory" init
@@ -661,7 +1129,7 @@ step_services() {
 
 # =============================================================================
 write_hermes_rules() {
-  mkdir -p "$HERMES_DIR/skills/caveman"
+  mkdir -p "$HERMES_DIR"
 
   # Regla global permanente (cargada en cada sesión de Hermes)
   cat > "$HERMES_DIR/SOUL.md" <<'EOF'
@@ -689,30 +1157,9 @@ write_hermes_rules() {
 - Never spawn subagents or parallel worker loops. Execute all steps sequentially in main context.
 EOF
 
-  # Skill explícita estilo caveman de GitHub
-  cat > "$HERMES_DIR/skills/caveman/SKILL.md" <<'EOF'
----
-name: caveman
-description: Ultra-compressed caveman communication across answers, chain-of-thought reasoning, and larrymemory SQLite writes.
----
-
-# Caveman Mode Rule
-
-Speak, think, and store memory with zero grammatical fat (~65-75% fewer tokens, 100% technical precision).
-
-## Rules
-1. **Cut noise**: remove articles (`el/la/un/una`, `a/an/the`), filler (`básicamente`, `en realidad`, `aquí tienes`, `just`, `basically`, `sure`), politeness, transitions.
-2. **Telegraphic syntax**: `[Subject] [verb] [object]`. Use `->` for cause/flow, `|` for separation.
-3. **Preserve exactness**: never alter code blocks, CLI flags, file paths, JSON keys, numbers, or technical terms.
-4. **Reasoning (`<think>`)**: internal chain-of-thought must use same clipped caveman fragments.
-5. **Database (`larrymemory`)**: compress every memory string into atomic caveman fact before `larrymemory_add`.
-
-## Examples
-- Bad: "Para solucionar el error, primero debes revisar el archivo de configuración y reiniciar el servicio."
-- Good: "Fix error: check config file -> restart service."
-- Memory write bad: "El usuario indicó que quiere ejecutar todo el modelo principal en la GPU."
-- Memory write good: "pref: run full main model on iGPU (-ngl 999, no CPU MoE offload)."
-EOF
+  # Las skills ya no viven en $HERMES_DIR/skills (Hermes inyecta su índice en el prompt):
+  # se sirven por la tool fija 'larryskill_run' del MCP larryskills. Se retira la versión antigua.
+  rm -f "$HERMES_DIR/skills/caveman/SKILL.md"; rmdir "$HERMES_DIR/skills/caveman" 2>/dev/null || true
 }
 
 step_hermes() {
@@ -754,14 +1201,14 @@ step_hermes() {
   hermes_py="$(head -n1 "$hermes_bin" 2>/dev/null | sed -n 's/^#!//p' | awk '{print $1}')"
   [ -x "${hermes_py:-}" ] || hermes_py="python3"
 
-  "$hermes_py" - "$HERMES_DIR/config.yaml" "$LIB/larry_memory_mcp.py" "$LARRY_HOME" "$EMB_DIM" "http://${LISTEN}" <<'PY'
+  "$hermes_py" - "$HERMES_DIR/config.yaml" "$LIB/larry_memory_mcp.py" "$LARRY_HOME" "$EMB_DIM" "http://${LISTEN}" "$LIB/larry_skills.py" <<'PY'
 import os, sys
 try:
     import yaml
 except ImportError as exc:
     sys.exit(f"falta PyYAML en {sys.executable}: {exc}")
 
-cfg_path, mcp_script, larry_home, emb_dim, api_url = sys.argv[1:6]
+cfg_path, mcp_script, larry_home, emb_dim, api_url, skills_script = sys.argv[1:7]
 os.makedirs(os.path.dirname(cfg_path), exist_ok=True)
 cfg = {}
 if os.path.exists(cfg_path):
@@ -796,6 +1243,12 @@ mcp["larrymemory"] = {
         "LARRY_API": api_url,
     },
 }
+# Una sola tool fija para todas las skills: añadir skills no cambia nada de lo que ve Hermes.
+mcp["larryskills"] = {
+    "command": "/usr/bin/python3",
+    "args": [skills_script, "mcp"],
+    "env": {"LARRY_HOME": larry_home, "LARRY_API": api_url},
+}
 cfg["mcp_servers"] = mcp
 
 with open(cfg_path, "w", encoding="utf-8") as f:
@@ -806,8 +1259,9 @@ PY
 step_verify() {
   log "Verificación sin modelos"
   "$LLAMA_SERVER" --version 2>&1 | head -n1
-  python3 -m py_compile "$LIB/larry_embed_server.py" "$LIB/larry_memory.py" "$LIB/larry_memory_mcp.py"
+  python3 -m py_compile "$LIB/larry_embed_server.py" "$LIB/larry_memory.py" "$LIB/larry_memory_mcp.py" "$LIB/larry_skills.py"
   "$BIN/larry-memory" stats
+  "$BIN/larry-skill" lint >/dev/null && "$BIN/larry-skill" list
   [ -s "$CFG_DIR/llama-swap.yaml" ] && "$BIN/llama-swap" -config "$CFG_DIR/llama-swap.yaml" -validate && echo "llama-swap.yaml válido"
   [ -s "$HERMES_DIR/config.yaml" ] && echo "Hermes config en $HERMES_DIR/config.yaml listo"
   cat <<EOF
@@ -821,13 +1275,37 @@ EOF
 }
 
 # =============================================================================
+# Migración Qwen3.6-35B-A3B -> Qwen4-35B-A3B UD-IQ3_XXS. Idempotente; deja copia de models.env.
+# Volver atrás: cp models.env.bak-<fecha> models.env && ./setup-larryos.sh config services
+step_upgrade() {
+  [ -x "$VENV/bin/hf" ] || die "falta el entorno OpenVINO: ejecuta primero el paso 'build'"
+  load_models_env
+  local old="${QWEN_GGUF:-}" envf="$LARRY_HOME/models.env" bak need_kb have_kb
+  log "Migrando modelo principal: ${old:-<ninguno>} -> $QWEN_REPO ($QWEN_QUANT)"
+  fetch_qwen
+  bak="$envf.bak-$(date +%Y%m%d-%H%M%S)"; cp -a "$envf" "$bak"
+  { grep -v '^QWEN_GGUF=' "$bak"; echo "QWEN_GGUF=$QWEN_GGUF"; } > "$envf"
+  log "models.env actualizado (copia: $bak)"
+  need_kb=$(( $(du -sk "$MODELS/$QWEN_DIRNAME" | cut -f1) + 6 * 1024 * 1024 ))   # pesos + ~6 GiB KV/compute
+  have_kb="$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
+  [ "$have_kb" -ge "$need_kb" ] || warn "RAM total $((have_kb/1048576)) GiB < ~$((need_kb/1048576)) GiB que pide Qwen4 en iGPU con -fit off: puede fallar la carga (baja MAIN_CTX)"
+  step_config
+  step_services
+  if [ "${PURGE_OLD:-0}" = 1 ] && [ -d "$MODELS/$QWEN_OLD_DIRNAME" ]; then
+    rm -rf "${MODELS:?}/$QWEN_OLD_DIRNAME"; log "Eliminado $MODELS/$QWEN_OLD_DIRNAME"
+  elif [ -d "$MODELS/$QWEN_OLD_DIRNAME" ]; then
+    log "Qwen3.6 sigue en $MODELS/$QWEN_OLD_DIRNAME ($(du -sh "$MODELS/$QWEN_OLD_DIRNAME" | cut -f1)); bórralo con PURGE_OLD=1 ./setup-larryos.sh upgrade"
+  fi
+}
+
+# =============================================================================
 main() {
   make_dirs
   local steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=(check build models config services hermes verify)
   for s in "${steps[@]}"; do
     case "$s" in
       check) step_check ;; build) step_build ;; models) step_models ;; config) step_config ;;
-      services) step_services ;; hermes) step_hermes ;; verify) step_verify ;;
+      services) step_services ;; hermes) step_hermes ;; verify) step_verify ;; upgrade) step_upgrade ;;
       *) die "paso desconocido: $s" ;;
     esac
   done
